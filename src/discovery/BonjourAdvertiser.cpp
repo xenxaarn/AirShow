@@ -158,7 +158,16 @@ bool BonjourAdvertiser::updateTxtRecord(const std::string& serviceType,
 }
 
 void BonjourAdvertiser::stop() {
+    m_available = false;
     m_running = false;
+
+    // Join the processing thread BEFORE touching the shared DNSServiceRef:
+    // the worker uses it in select()/DNSServiceProcessResult() outside our
+    // mutex. Waiting here (select() has a 1 s timeout) guarantees it is no
+    // longer dereferencing m_sharedConnection when we deallocate it.
+    if (m_thread.joinable()) {
+        m_thread.join();
+    }
 
     {
         std::lock_guard<std::mutex> lock(m_mutex);
@@ -176,12 +185,6 @@ void BonjourAdvertiser::stop() {
 #endif
         m_sharedConnection = nullptr;
     }
-
-    if (m_thread.joinable()) {
-        m_thread.join();
-    }
-
-    m_available = false;
 }
 
 // ── Private implementation ─────────────────────────────────────────────────────

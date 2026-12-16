@@ -16,10 +16,14 @@
 // Qt
 #include <QMetaObject>
 #include <QHostAddress>
+#include <QThread>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <future>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #ifdef _WIN32
@@ -58,6 +62,28 @@ static std::string getArgValue(IXML_Document* actionDoc, const char* argName) {
     return val ? std::string(val) : std::string{};
 }
 
+// Run a GStreamer operation on the Qt/main thread that owns MediaPipeline.
+// libupnp invokes SOAP handlers on its own worker threads; querying or
+// mutating the GStreamer pipeline directly from there races with the main
+// thread's pipeline state changes. A short timeout keeps shutdown from
+// deadlocking if the event loop has already stopped; the queued call is bound
+// to `owner` so Qt cancels it if the handler is destroyed.
+template <typename Fn>
+auto runOnObjectThread(QObject* owner, const std::atomic<bool>& stopping,
+                       Fn fn, decltype(fn()) fallback) -> decltype(fn()) {
+    using R = decltype(fn());
+    if (QThread::currentThread() == owner->thread()) return fn();
+    if (stopping.load(std::memory_order_acquire)) return fallback;
+    auto promise = std::make_shared<std::promise<R>>();
+    auto future = promise->get_future();
+    QMetaObject::invokeMethod(owner, [fn = std::move(fn), promise]() mutable {
+        promise->set_value(fn());
+    }, Qt::QueuedConnection);
+    if (future.wait_for(std::chrono::milliseconds(1000)) != std::future_status::ready)
+        return fallback;
+    return future.get();
+}
+
 // ── DlnaHandler ───────────────────────────────────────────────────────────────
 
 DlnaHandler::DlnaHandler(ConnectionBridge* connectionBridge)
@@ -72,15 +98,20 @@ DlnaHandler::~DlnaHandler() {
 bool DlnaHandler::start() {
     // DlnaHandler does not own its own libupnp listener — UpnpAdvertiser does.
     // start() just marks us as ready to receive SOAP callbacks via handleSoapAction.
+    m_stopping.store(false, std::memory_order_release);
     m_running = true;
     return true;
 }
 
 void DlnaHandler::stop() {
     if (!m_running) return;
+    m_stopping.store(true, std::memory_order_release);
+    m_running = false;
 
-    // Stop URI pipeline if a DLNA session is active
-    QMetaObject::invokeMethod(this, [this]() {
+    // Run directly when already on the Qt thread (the normal shutdown path,
+    // including after app.exec() has returned when queued events will never
+    // run again). If called from another thread, marshal to the owner thread.
+    auto cleanup = [this]() {
         if (m_pipeline) {
             bool wasPlaying = false;
             {
@@ -98,9 +129,12 @@ void DlnaHandler::stop() {
         if (m_connectionBridge) {
             m_connectionBridge->setConnected(false);
         }
-    }, Qt::QueuedConnection);
-
-    m_running = false;
+    };
+    if (QThread::currentThread() == thread()) {
+        cleanup();
+    } else {
+        QMetaObject::invokeMethod(this, cleanup, Qt::QueuedConnection);
+    }
 }
 
 void DlnaHandler::setMediaPipeline(MediaPipeline* pipeline) {
@@ -116,6 +150,10 @@ void DlnaHandler::setSecurityManager(SecurityManager* sm) {
 int DlnaHandler::handleSoapAction(const void* event) {
     // Pattern 2 from RESEARCH.md — verified against libupnp tv_device sample.
     const auto* req = static_cast<const UpnpActionRequest*>(event);
+    if (m_stopping.load(std::memory_order_acquire)) {
+        UpnpActionRequest_set_ErrCode(const_cast<UpnpActionRequest*>(req), 503);
+        return UPNP_E_SUCCESS;
+    }
 
     // Phase 7 (SEC-03): Reject SOAP actions from non-RFC1918 source IPs (D-08).
     // UpnpActionRequest_get_CtrlPtIPAddr returns a struct sockaddr_storage*.
@@ -450,9 +488,18 @@ int DlnaHandler::onGetTransportInfo(const void* /*req*/, void** result) {
 }
 
 int DlnaHandler::onGetPositionInfo(const void* /*req*/, void** result) {
-    // Query position and duration from pipeline (Pitfall 6: duration may be -1 for streams)
-    gint64 pos = (m_pipeline) ? m_pipeline->queryPosition() : -1;
-    gint64 dur = (m_pipeline) ? m_pipeline->queryDuration() : -1;
+    // Query position and duration from the pipeline on its owning (Qt) thread.
+    // Pitfall 6: duration may be -1 for streams.
+    const auto queried = runOnObjectThread(
+        this, m_stopping,
+        [this]() {
+            return std::pair<gint64, gint64>{
+                m_pipeline ? m_pipeline->queryPosition() : -1,
+                m_pipeline ? m_pipeline->queryDuration() : -1};
+        },
+        std::pair<gint64, gint64>{-1, -1});
+    const gint64 pos = queried.first;
+    const gint64 dur = queried.second;
 
     std::string posStr = (pos >= 0) ? formatGstTime(pos) : "0:00:00";
     std::string durStr = (dur >= 0) ? formatGstTime(dur) : "NOT_IMPLEMENTED";
@@ -491,7 +538,10 @@ int DlnaHandler::onGetPositionInfo(const void* /*req*/, void** result) {
 }
 
 int DlnaHandler::onGetMediaInfo(const void* /*req*/, void** result) {
-    gint64 dur = (m_pipeline) ? m_pipeline->queryDuration() : -1;
+    const gint64 dur = runOnObjectThread(
+        this, m_stopping,
+        [this]() { return m_pipeline ? m_pipeline->queryDuration() : gint64{-1}; },
+        gint64{-1});
     std::string durStr = (dur >= 0) ? formatGstTime(dur) : "NOT_IMPLEMENTED";
 
     std::string currentUri;
@@ -559,7 +609,10 @@ int DlnaHandler::onSetVolume(const void* req, void** result) {
 }
 
 int DlnaHandler::onGetVolume(const void* /*req*/, void** result) {
-    double vol = (m_pipeline) ? m_pipeline->getVolume() : 1.0;
+    const double vol = runOnObjectThread(
+        this, m_stopping,
+        [this]() { return m_pipeline ? m_pipeline->getVolume() : 1.0; },
+        1.0);
     int upnpVol = static_cast<int>(vol * 100.0 + 0.5);
     upnpVol = std::max(0, std::min(100, upnpVol));
 
@@ -592,7 +645,10 @@ int DlnaHandler::onSetMute(const void* req, void** result) {
 }
 
 int DlnaHandler::onGetMute(const void* /*req*/, void** result) {
-    bool muted = (m_pipeline) ? m_pipeline->isMuted() : false;
+    const bool muted = runOnObjectThread(
+        this, m_stopping,
+        [this]() { return m_pipeline ? m_pipeline->isMuted() : false; },
+        false);
 
     auto** doc = reinterpret_cast<IXML_Document**>(result);
     *doc = nullptr;

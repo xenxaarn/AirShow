@@ -11,6 +11,10 @@ namespace airshow {
 //   UDP 1900  — SSDP (DLNA discovery)
 //   TCP 7000  — AirPlay mirroring
 //   TCP 8009  — Google Cast
+//   TCP 7250  — Miracast MS-MICE control channel
+//   TCP 7400  — AirShow companion protocol
+//   TCP 7401  — Web interface
+//   UDP 1028  — Miracast RTP media
 class WindowsFirewall {
 public:
     // Attempt to register all required firewall rules.

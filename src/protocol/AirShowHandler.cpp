@@ -12,6 +12,7 @@
 #include <QDebug>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QPointer>
 #include <QtEndian>
 
 // GStreamer
@@ -114,6 +115,7 @@ void AirShowHandler::onNewConnection() {
             this, &AirShowHandler::onDisconnected);
 
     m_state = State::Handshake;
+    m_approvalPending = false;
     m_readBuffer.clear();
 
     qInfo("AirShowHandler: new connection from %s",
@@ -127,8 +129,20 @@ void AirShowHandler::onReadyRead() {
     m_readBuffer.append(m_client->readAll());
 
     if (m_state == State::Handshake) {
+        if (m_readBuffer.size() > kMaxHandshakeLineBytes) {
+            qWarning("AirShowHandler: handshake line exceeds %d bytes — disconnecting",
+                     kMaxHandshakeLineBytes);
+            disconnectClient();
+            return;
+        }
         handleHandshake();
     } else if (m_state == State::Streaming) {
+        if (m_readBuffer.size() >
+            kMaxFramePayloadBytes + static_cast<qsizetype>(kFrameHeaderSize)) {
+            qWarning("AirShowHandler: read buffer exceeds frame limit — disconnecting");
+            disconnectClient();
+            return;
+        }
         handleStreamingData();
     }
 }
@@ -141,10 +155,17 @@ void AirShowHandler::onDisconnected() {
 // ── Protocol handling ─────────────────────────────────────────────────────────
 
 void AirShowHandler::handleHandshake() {
+    if (m_approvalPending) return;
+
     // Wait for a complete newline-terminated JSON line
     const int newlineIdx = m_readBuffer.indexOf('\n');
     if (newlineIdx < 0)
         return;  // incomplete — wait for more data
+    if (newlineIdx > kMaxHandshakeLineBytes) {
+        qWarning("AirShowHandler: handshake line too long — disconnecting");
+        disconnectClient();
+        return;
+    }
 
     QByteArray jsonLine = m_readBuffer.left(newlineIdx);
     m_readBuffer.remove(0, newlineIdx + 1);  // consume including newline
@@ -175,6 +196,46 @@ void AirShowHandler::handleHandshake() {
 
     // Extract client metadata
     m_clientDeviceName = obj[QStringLiteral("deviceName")].toString();
+
+    // Security: reject non-local peers and require approval when configured.
+    // This runs on the Qt main thread, so the approval must be asynchronous.
+    if (m_security) {
+        const QHostAddress peer = m_client->peerAddress();
+        if (!SecurityManager::isLocalNetwork(peer)) {
+            qWarning("AirShowHandler: rejecting non-local client %s",
+                     qPrintable(peer.toString()));
+            disconnectClient();
+            return;
+        }
+        m_approvalPending = true;
+        QPointer<AirShowHandler> self(this);
+        QPointer<QTcpSocket> client(m_client);
+        const QJsonObject hello = obj;
+        m_security->checkConnectionAsync(
+            m_clientDeviceName.isEmpty() ? QStringLiteral("AirShow Sender")
+                                         : m_clientDeviceName,
+            QStringLiteral("airshow"), peer.toString(),
+            [self, client, hello](bool approved) {
+                if (!self || !client || client != self->m_client ||
+                    self->m_state != State::Handshake) {
+                    return;
+                }
+                self->m_approvalPending = false;
+                if (!approved) {
+                    qInfo("AirShowHandler: connection denied by security manager");
+                    self->disconnectClient();
+                    return;
+                }
+                self->finishHandshake(hello);
+            });
+        return;
+    }
+
+    finishHandshake(obj);
+}
+
+void AirShowHandler::finishHandshake(const QJsonObject& obj) {
+    if (!m_client) return;
 
     // Build HELLO_ACK — echo back the negotiated quality parameters
     // (for now we accept what the sender requests unchanged)
@@ -219,16 +280,25 @@ void AirShowHandler::handleStreamingData() {
     while (m_readBuffer.size() >= kFrameHeaderSize) {
         // Read the payload length from the header (big-endian uint32 at offset 2)
         const auto* bytes = reinterpret_cast<const uchar*>(m_readBuffer.constData());
-        quint32 payloadLen = qFromBigEndian<quint32>(bytes + 2);
+        const quint32 payloadLen = qFromBigEndian<quint32>(bytes + 2);
 
-        // Wait until we have the complete frame (header + payload)
-        if (m_readBuffer.size() < kFrameHeaderSize + static_cast<int>(payloadLen))
-            break;
+        // Validate before doing any signed arithmetic: a malformed length must
+        // never wrap to a zero/negative frame size (which used to spin forever).
+        if (payloadLen > kMaxFramePayloadBytes) {
+            qWarning("AirShowHandler: frame payload length %u exceeds limit — disconnecting",
+                     static_cast<unsigned>(payloadLen));
+            disconnectClient();
+            return;
+        }
+        const qint64 totalLen = static_cast<qint64>(kFrameHeaderSize) + payloadLen;
+        if (m_readBuffer.size() < totalLen)
+            break;  // wait for the rest of the frame
 
-        QByteArray frameData = m_readBuffer.left(kFrameHeaderSize + static_cast<int>(payloadLen));
-        m_readBuffer.remove(0, kFrameHeaderSize + static_cast<int>(payloadLen));
+        QByteArray frameData = m_readBuffer.left(static_cast<qsizetype>(totalLen));
+        m_readBuffer.remove(0, static_cast<qsizetype>(totalLen));
 
         processFrame(frameData);
+        if (!m_client) return;  // processFrame may have disconnected
     }
 }
 
@@ -295,6 +365,7 @@ void AirShowHandler::disconnectClient() {
 
     m_readBuffer.clear();
     m_audioCapSet = false;
+    m_approvalPending = false;
     m_state = State::Idle;
 
     if (m_connectionBridge) {

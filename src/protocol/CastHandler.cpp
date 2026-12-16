@@ -38,8 +38,16 @@ bool CastHandler::start() {
 }
 
 void CastHandler::stop() {
-    if (!m_receiver) return;
+    if (!m_receiver) {
+        // Still detach any URI callback that captured `this`; the pipeline may
+        // outlive this handler and its bus thread can fire at any time.
+        if (m_pipeline) m_pipeline->setUriEndedCallback({});
+        return;
+    }
     m_receiver.reset();  // stops the server and ends all sessions
+    // Sessions stop the URI pipeline on teardown, but make sure no callback
+    // that captured this CastHandler remains installed on the shared pipeline.
+    if (m_pipeline) m_pipeline->setUriEndedCallback({});
     qDebug("CastHandler: stopped");
 }
 
@@ -182,7 +190,10 @@ void CastHandler::stopStream() {
     if (m_pipeline) {
         m_pipeline->stopCast();
         // DLNA shares the URI pipeline: leave it alone if it has taken over.
-        if (ownsUriPipeline()) m_pipeline->stopUri();
+        if (ownsUriPipeline()) {
+            m_pipeline->setUriEndedCallback({});
+            m_pipeline->stopUri();
+        }
     }
     m_uriGeneration = 0;
 }

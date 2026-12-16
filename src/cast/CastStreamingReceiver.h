@@ -66,11 +66,20 @@ private slots:
 private:
     using Clock = std::chrono::steady_clock;
 
+    // A Cast frame is at most a few thousand RTP packets (the sender's MTU is
+    // ~1200 bytes). Capping the per-frame packet table keeps a crafted 16-bit
+    // max_packet_id from allocating ~65k entries for every frame in the window.
+    static constexpr int kMaxPacketsPerFrame = 2048;
+    // Reject a frame whose chunks would exceed this total (defense in depth
+    // against many maximum-size UDP datagrams filling the reassembly buffer).
+    static constexpr size_t kMaxFrameBytes = 16 * 1024 * 1024;
+
     struct PendingFrame {
         int                     maxPacketId = -1;
         std::vector<QByteArray> chunks;
         std::vector<bool>       have;
         int                     received = 0;
+        size_t                  bytes = 0;
         bool                    keyFrame = false;
         bool complete() const { return maxPacketId >= 0 && received == maxPacketId + 1; }
     };

@@ -830,8 +830,9 @@ GstBusSyncReply MediaPipeline::onUriBusMessage(GstBus*, GstMessage* msg, gpointe
     }
 
     if ((t == GST_MESSAGE_ERROR || t == GST_MESSAGE_EOS) &&
-        !ctx.ended.exchange(true) && ctx.onEnded) {
-        ctx.onEnded(t == GST_MESSAGE_ERROR);
+        !ctx.ended.exchange(true)) {
+        std::lock_guard<std::mutex> lock(ctx.callbackMutex);
+        if (ctx.onEnded) ctx.onEnded(t == GST_MESSAGE_ERROR);
     }
 
     if (t == GST_MESSAGE_ASYNC_DONE && GST_MESSAGE_SRC(msg) == GST_OBJECT(ctx.pipeline) &&
@@ -864,7 +865,9 @@ void MediaPipeline::setUriStartPosition(gint64 positionNs) {
 }
 
 void MediaPipeline::setUriEndedCallback(std::function<void(bool)> onEnded) {
-    if (m_uriContext) m_uriContext->onEnded = std::move(onEnded);
+    if (!m_uriContext) return;
+    std::lock_guard<std::mutex> lock(m_uriContext->callbackMutex);
+    m_uriContext->onEnded = std::move(onEnded);
 }
 
 bool MediaPipeline::uriStartSeeked() const {

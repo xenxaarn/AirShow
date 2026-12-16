@@ -147,13 +147,36 @@ bool SecurityManager::checkConnection(const QString& deviceName,
 
     // Dispatch to Qt event loop (QueuedConnection marshals across thread boundary)
     QMetaObject::invokeMethod(this, [this, req]() {
+        if (req->state.load() != 0) return;  // timed out before registration
         m_pendingRequests[req->requestId] = req;
+        if (req->state.load() != 0) {
+            m_pendingRequests.remove(req->requestId);
+            return;
+        }
         emit requestApproval(req->requestId, req->deviceName, req->protocol);
     }, Qt::QueuedConnection);
 
     // Block calling thread until resolveApproval() releases or timeout fires
     bool acquired = req->semaphore.tryAcquire(1, m_approvalTimeoutMs);
-    return acquired && req->approved;
+    if (!acquired) {
+        int expected = 0;
+        if (req->state.compare_exchange_strong(expected, 2)) {
+            // Timed out before a resolution. Remove any stale map entry once
+            // the event loop runs, and make sure a queued prompt never shows.
+            const QString id = req->requestId;
+            QMetaObject::invokeMethod(this, [this, id]() {
+                auto it = m_pendingRequests.find(id);
+                if (it != m_pendingRequests.end() && it.value()->state.load() != 0)
+                    m_pendingRequests.erase(it);
+            }, Qt::QueuedConnection);
+            return false;
+        }
+        // resolveApproval() won the race right at the deadline; wait for it to
+        // finish publishing the decision (release provides the barrier).
+        if (req->semaphore.tryAcquire(1, 100)) return req->approved;
+        return false;
+    }
+    return req->approved;
 }
 
 // Alias so tests can refer to the synchronous variant by an explicit name
@@ -186,7 +209,8 @@ void SecurityManager::checkConnectionAsync(const QString& deviceName,
 
     // Prompt required — store callback and emit signal
     QString requestId = QUuid::createUuid().toString(QUuid::WithoutBraces);
-    m_asyncCallbacks[requestId] = std::move(callback);
+    m_asyncCallbacks.insert(requestId,
+                            AsyncApprovalRequest{std::move(callback), deviceIdentifier});
     emit requestApproval(requestId, deviceName, protocol);
 }
 
@@ -203,6 +227,10 @@ void SecurityManager::resolveApproval(const QString& requestId, bool approved) {
     if (syncIt != m_pendingRequests.end()) {
         auto req = syncIt.value();
         m_pendingRequests.erase(syncIt);
+        int expected = 0;
+        if (!req->state.compare_exchange_strong(expected, 1)) {
+            return;  // already timed out; ignore a late dialog answer
+        }
         req->approved = approved;
         if (approved && !req->deviceIdentifier.isEmpty()) {
             m_settings.addTrustedDevice(req->deviceIdentifier);
@@ -214,13 +242,12 @@ void SecurityManager::resolveApproval(const QString& requestId, bool approved) {
     // Handle async pending request
     auto asyncIt = m_asyncCallbacks.find(requestId);
     if (asyncIt != m_asyncCallbacks.end()) {
-        auto cb = asyncIt.value();
+        AsyncApprovalRequest req = std::move(asyncIt.value());
         m_asyncCallbacks.erase(asyncIt);
-        if (approved) {
-            // Identifier not stored for async path here — callers pass it upstream
-            // (CastHandler will store the UUID before calling checkConnectionAsync)
+        if (approved && !req.deviceIdentifier.isEmpty()) {
+            m_settings.addTrustedDevice(req.deviceIdentifier);
         }
-        if (cb) cb(approved);
+        if (req.callback) req.callback(approved);
     }
 }
 

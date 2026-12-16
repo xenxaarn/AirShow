@@ -268,6 +268,24 @@ bool UpnpAdvertiser::isRunning() const {
     return m_running;
 }
 
+// Escape XML text content so receiver names with &, <, >, quotes, etc. do not
+// corrupt the device description XML served to DLNA controllers.
+static std::string xmlEscapeText(const std::string& text) {
+    std::string out;
+    out.reserve(text.size());
+    for (char c : text) {
+        switch (c) {
+        case '&':  out += "&amp;";  break;
+        case '<':  out += "&lt;";   break;
+        case '>':  out += "&gt;";   break;
+        case '"':  out += "&quot;"; break;
+        case '\'': out += "&apos;"; break;
+        default:   out += c;        break;
+        }
+    }
+    return out;
+}
+
 // static
 int UpnpAdvertiser::upnpCallback(Upnp_EventType_e eventType,
                                  const void* event,
@@ -308,9 +326,9 @@ std::string UpnpAdvertiser::writeRuntimeXml(const std::string& receiverName,
         }
     };
     replaceAll(xml, "<friendlyName>AirShow</friendlyName>",
-                    "<friendlyName>" + receiverName + "</friendlyName>");
+                    "<friendlyName>" + xmlEscapeText(receiverName) + "</friendlyName>");
     replaceAll(xml, "<UDN>uuid:00000000-0000-0000-0000-000000000000</UDN>",
-                    "<UDN>" + udn + "</UDN>");
+                    "<UDN>" + xmlEscapeText(udn) + "</UDN>");
 
     // Write into the web root so libupnp's HTTP server can serve it
     QDir().mkpath(QString::fromStdString(webRootDir()));

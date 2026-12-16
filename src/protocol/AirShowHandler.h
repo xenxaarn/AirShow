@@ -6,6 +6,7 @@
 // Forward declarations — avoid pulling in Qt network headers in the interface
 class QTcpServer;
 class QTcpSocket;
+class QJsonObject;
 
 namespace airshow {
 
@@ -47,6 +48,10 @@ public:
     static constexpr uint8_t  kFlagEndOfAU   = 0x02;
     static constexpr uint16_t kAirShowPort   = 7400;
     static constexpr int      kFrameHeaderSize = 16;
+    // Protocol sanity limits: reject oversized handshake lines / frames instead
+    // of buffering/allocating without bound.
+    static constexpr int      kMaxHandshakeLineBytes = 64 * 1024;
+    static constexpr uint32_t kMaxFramePayloadBytes  = 32u * 1024u * 1024u;
 
     // Parsed representation of one 16-byte binary frame header
     struct FrameHeader {
@@ -81,6 +86,7 @@ private slots:
 
 private:
     void handleHandshake();
+    void finishHandshake(const QJsonObject& hello);
     void handleStreamingData();
     void processFrame(const QByteArray& frameData);
     void disconnectClient();
@@ -93,6 +99,7 @@ private:
     State             m_state             = State::Idle;
     bool              m_running           = false;
     bool              m_audioCapSet       = false;  // true after PCM caps set on audioAppsrc
+    bool              m_approvalPending   = false;  // HELLO parsed, waiting for approval
     QByteArray        m_readBuffer;
     QString           m_clientDeviceName;
 };

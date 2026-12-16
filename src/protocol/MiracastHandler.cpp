@@ -366,6 +366,7 @@ void MiracastHandler::connectToSource() {
     }
 
     m_rtspBuffer.clear();
+    m_rtspProtocolError = false;
     m_cseq = 1;
     m_presentationUrl.clear();
     m_sessionId.clear();
@@ -404,11 +405,18 @@ void MiracastHandler::onRtspConnected() {
 void MiracastHandler::onRtspData() {
     if (!m_rtspSocket) return;
     m_rtspBuffer.append(m_rtspSocket->readAll());
+    if (m_rtspBuffer.size() > kMaxRtspBufferBytes) {
+        qWarning("MiracastHandler: RTSP buffer exceeds %d bytes — dropping session",
+                 kMaxRtspBufferBytes);
+        teardown();
+        return;
+    }
 
     // Process all complete messages in the buffer. The WFD sink reacts to each
     // message by its method (requests) or by the CSeq of the request it answers
     // (responses), so keepalives, triggers and TEARDOWN work in any state.
     RtspMessage msg;
+    m_rtspProtocolError = false;
     while (m_rtspSocket && parseNextRtspMessage(msg)) {
         m_silentTicks = 0;
         qDebug("Miracast: RTSP received [%s] state=%d cseq=%d status=%d",
@@ -422,6 +430,10 @@ void MiracastHandler::onRtspData() {
         } else {
             handleRtspResponse(msg);
         }
+    }
+    if (m_rtspSocket && m_rtspProtocolError) {
+        qWarning("MiracastHandler: malformed RTSP message — dropping session");
+        teardown();
     }
 }
 
@@ -756,6 +768,7 @@ void MiracastHandler::teardown() {
     }
 
     m_rtspBuffer.clear();
+    m_rtspProtocolError = false;
     m_miceBuffer.clear();
     m_sourceName.clear();
     m_sourceId.clear();
@@ -882,9 +895,19 @@ bool MiracastHandler::parseNextRtspMessage(RtspMessage& msg) {
         const QString value = line.mid(colonIdx + 1).trimmed();
 
         if (key == QStringLiteral("cseq")) {
-            msg.cseq = value.toInt();
+            bool ok = false;
+            const int cseq = value.toInt(&ok);
+            if (ok) msg.cseq = cseq;
         } else if (key == QStringLiteral("content-length")) {
-            msg.contentLength = value.toInt();
+            bool ok = false;
+            const int len = value.toInt(&ok);
+            if (!ok || len < 0 || len > kMaxRtspBodyBytes) {
+                qWarning("MiracastHandler: invalid RTSP Content-Length '%s'",
+                         qPrintable(value));
+                m_rtspProtocolError = true;
+                return false;
+            }
+            msg.contentLength = len;
         } else if (key == QStringLiteral("content-type")) {
             msg.contentType = value;
         } else if (key == QStringLiteral("session")) {
@@ -892,9 +915,9 @@ bool MiracastHandler::parseNextRtspMessage(RtspMessage& msg) {
         }
     }
 
-    // Check if body is complete
+    // Check if body is complete (contentLength is bounds-checked above)
     const int messageEnd = headerEnd + 4 + msg.contentLength;
-    if (m_rtspBuffer.size() < messageEnd) {
+    if (messageEnd < 0 || m_rtspBuffer.size() < messageEnd) {
         return false;  // Body incomplete
     }
 

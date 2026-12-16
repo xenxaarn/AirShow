@@ -172,7 +172,10 @@ private:
     // Shared with the bus handler, which runs on GStreamer threads.
     struct UriContext {
         GstElement*               pipeline = nullptr;
+        // Guarded by callbackMutex: written from the Qt thread, read from
+        // GStreamer's bus thread. Clearing waits for an in-flight callback.
         std::function<void(bool)> onEnded;
+        mutable std::mutex        callbackMutex;
         std::atomic<gint64>       startPosition{0};
         std::atomic<bool>         startHandled{false};
         std::atomic<bool>         seeked{false};

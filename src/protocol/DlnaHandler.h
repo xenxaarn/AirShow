@@ -3,6 +3,7 @@
 #include <QObject>
 #include <string>
 #include <mutex>
+#include <atomic>
 
 // gint64 forward: include gst types via glib primitives to avoid full GStreamer pull in header
 #include <glib.h>
@@ -72,6 +73,7 @@ private:
     ConnectionBridge* m_connectionBridge = nullptr;
     SecurityManager*  m_securityManager  = nullptr;
     bool              m_running          = false;
+    std::atomic<bool> m_stopping{false};
     TransportState    m_transportState   = TransportState::STOPPED;
     std::string       m_currentUri;
     std::string       m_currentMetadata;

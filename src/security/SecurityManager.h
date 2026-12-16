@@ -5,6 +5,7 @@
 #include <QHostAddress>
 #include <QHash>
 #include <QSemaphore>
+#include <atomic>
 #include <functional>
 #include <memory>
 
@@ -23,6 +24,9 @@ struct ApprovalRequest {
     QString    deviceIdentifier;
     QSemaphore semaphore{0};    // Starts locked; released by resolveApproval()
     bool       approved{false};
+    // 0 = pending, 1 = resolved, 2 = timed out. Guards against a prompt that
+    // resolves after checkConnection() already returned denial.
+    std::atomic<int> state{0};
 };
 
 // ---------------------------------------------------------------------------
@@ -127,11 +131,16 @@ private:
     AppSettings& m_settings;
     int          m_approvalTimeoutMs{15000};
 
+    struct AsyncApprovalRequest {
+        std::function<void(bool)> callback;
+        QString                   deviceIdentifier;
+    };
+
     // Both maps are Qt-thread-only (accessed only inside invokeMethod lambdas
     // and resolveApproval). The semaphore in each ApprovalRequest acts as the
     // cross-thread synchronization primitive.
     QHash<QString, std::shared_ptr<ApprovalRequest>>  m_pendingRequests;
-    QHash<QString, std::function<void(bool)>>          m_asyncCallbacks;
+    QHash<QString, AsyncApprovalRequest>              m_asyncCallbacks;
 };
 
 } // namespace airshow

@@ -223,6 +223,12 @@ private:
     int               m_silentTicks        = 0;
     uint64_t          m_lastFrames         = 0;
 
+    // RTSP framing limits: malformed/hostile peers must not grow the buffer
+    // without bound or make the parser loop on an invalid body length.
+    static constexpr int kMaxRtspBufferBytes = 64 * 1024;
+    static constexpr int kMaxRtspBodyBytes   = 64 * 1024;
+    bool              m_rtspProtocolError = false;
+
     // Accumulation buffers (TCP is a byte stream; messages may be split or coalesced)
     QByteArray        m_rtspBuffer;
     QByteArray        m_miceBuffer;

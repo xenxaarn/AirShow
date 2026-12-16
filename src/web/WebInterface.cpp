@@ -57,12 +57,32 @@ void WebInterface::onNewConnection() {
         QTcpSocket* socket = m_server->nextPendingConnection();
         if (!socket) continue;
 
-        // Read the HTTP request when data arrives
+        // Accumulate the request across readyRead signals: TCP may split the
+        // request line or headers across multiple packets.
         connect(socket, &QTcpSocket::readyRead, this, [this, socket]() {
-            handleRequest(socket);
+            QByteArray& buf = m_requestBuffers[socket];
+            buf.append(socket->readAll());
+            if (buf.size() > kMaxRequestBytes) {
+                m_requestBuffers.remove(socket);
+                sendResponse(socket, 400, "text/plain", "Request Header Fields Too Large");
+                return;
+            }
+            const int headerEnd = buf.indexOf("\r\n\r\n");
+            const int lfEnd = buf.indexOf("\n\n");
+            int end = headerEnd;
+            if (end < 0 || (lfEnd >= 0 && lfEnd < end)) {
+                end = lfEnd;
+            }
+            if (end < 0) return;  // wait for the rest of the headers
+            const QByteArray requestHead = buf.left(end);
+            m_requestBuffers.remove(socket);
+            handleRequest(socket, requestHead);
         });
 
         // Clean up on disconnect
+        connect(socket, &QTcpSocket::disconnected, this, [this, socket]() {
+            m_requestBuffers.remove(socket);
+        });
         connect(socket, &QTcpSocket::disconnected, socket, &QTcpSocket::deleteLater);
 
         // Timeout: close sockets that don't send a request within 5 seconds
@@ -74,10 +94,7 @@ void WebInterface::onNewConnection() {
     }
 }
 
-void WebInterface::handleRequest(QTcpSocket* socket) {
-    QByteArray request = socket->readAll();
-    if (request.isEmpty()) return;
-
+void WebInterface::handleRequest(QTcpSocket* socket, const QByteArray& request) {
     // Parse the request line (first line: "GET /path HTTP/1.1")
     int lineEnd = request.indexOf("\r\n");
     if (lineEnd < 0) lineEnd = request.indexOf("\n");

@@ -226,6 +226,7 @@ int main(int argc, char* argv[]) {
                       "Please open the following ports manually:\n"
                       "  UDP 5353 (mDNS), UDP 1900 (SSDP),\n"
                       "  TCP 7000 (AirPlay), TCP 8009 (Google Cast),\n"
+                      "  TCP 7250 (Miracast control), UDP 1028 (Miracast RTP),\n"
                       "  TCP 7400 (AirShow), TCP 7401 (Web Interface)");
         }
         settings.setFirstLaunchComplete();
@@ -363,9 +364,6 @@ int main(int argc, char* argv[]) {
                  "landing page will not be available");
     } else {
         // Log the URLs for user convenience
-        QStringList ips = QNetworkInterface::allInterfaces()
-            .first().addressEntries().isEmpty()
-            ? QStringList{} : QStringList{};
         for (const QNetworkInterface& iface : QNetworkInterface::allInterfaces()) {
             if (iface.flags().testFlag(QNetworkInterface::IsLoopBack)) continue;
             if (!iface.flags().testFlag(QNetworkInterface::IsUp)) continue;

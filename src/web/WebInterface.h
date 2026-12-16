@@ -3,6 +3,7 @@
 #include <QTcpServer>
 #include <QTcpSocket>
 #include <QString>
+#include <QHash>
 #include <cstdint>
 
 namespace airshow {
@@ -41,8 +42,8 @@ private slots:
     void onNewConnection();
 
 private:
-    // Handle a single HTTP request from a connected socket.
-    void handleRequest(QTcpSocket* socket);
+    // Handle a complete HTTP request (header block) from a connected socket.
+    void handleRequest(QTcpSocket* socket, const QByteArray& requestHead);
 
     // Generate the landing page HTML.
     QByteArray buildLandingPage() const;
@@ -60,6 +61,10 @@ private:
 
     // Get this machine's local IP addresses for display.
     static QStringList localIpAddresses();
+
+    // Per-connection receive buffers for fragmented HTTP request headers.
+    QHash<QTcpSocket*, QByteArray> m_requestBuffers;
+    static constexpr int kMaxRequestBytes = 16 * 1024;
 
     QTcpServer* m_server   = nullptr;
     AppSettings* m_settings = nullptr;

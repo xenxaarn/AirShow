@@ -183,6 +183,7 @@ void CastStreamingReceiver::handleRtp(StreamState& s, const uint8_t* d, size_t n
     const int     packetId    = be16(d + 14);
     const int     maxPacketId = be16(d + 16);
     if (maxPacketId == 0xFFFF || packetId > maxPacketId) return;
+    if (maxPacketId >= kMaxPacketsPerFrame || packetId >= kMaxPacketsPerFrame) return;
 
     size_t off = kRtpMinSize + (hasRefId ? 1 : 0);
     for (int i = 0; i < extCount; ++i) {
@@ -206,9 +207,12 @@ void CastStreamingReceiver::handleRtp(StreamState& s, const uint8_t* d, size_t n
     }
     if (packetId == 0) f.keyFrame = keyFrame;
     if (f.have[static_cast<size_t>(packetId)]) return;  // retransmitted duplicate
+    const size_t chunkSize = n - off;
+    if (f.bytes + chunkSize > kMaxFrameBytes) return;
+    f.bytes += chunkSize;
     f.have[static_cast<size_t>(packetId)] = true;
     f.chunks[static_cast<size_t>(packetId)] =
-        QByteArray(reinterpret_cast<const char*>(d + off), static_cast<qsizetype>(n - off));
+        QByteArray(reinterpret_cast<const char*>(d + off), static_cast<qsizetype>(chunkSize));
     ++f.received;
 
     if (f.complete() && frameId == s.checkpoint + 1) deliverReadyFrames(s);

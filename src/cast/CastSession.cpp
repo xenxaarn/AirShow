@@ -47,6 +47,11 @@ static constexpr const char* kAppIdChromeMirror = "0F5096E8";
 static constexpr const char* kAppIdDefaultMedia = "CC1AD845";
 static constexpr const char* kAppIdAudioMirror  = "85CDB22F";  // audio-only mirroring
 
+// Upper bound for one CASTV2 message. Real messages (auth, JSON control,
+// WebRTC SDP) are a few KB; rejecting larger lengths before buffering prevents
+// a 4-byte length prefix from forcing an unbounded allocation.
+static constexpr uint32_t kMaxCastMessageBytes = 1024 * 1024;
+
 // ── CastSession ───────────────────────────────────────────────────────────────
 
 CastSession::CastSession(QSslSocket* socket,
@@ -99,11 +104,21 @@ void CastSession::onReadyRead() {
             std::memcpy(&lenBe, m_buffer.constData(), 4);
             m_expectedLen = qFromBigEndian<uint32_t>(lenBe);
             m_buffer.remove(0, 4);
+            if (m_expectedLen > kMaxCastMessageBytes) {
+                qWarning("CastSession: message length %u exceeds limit %u — closing session",
+                         static_cast<unsigned>(m_expectedLen),
+                         static_cast<unsigned>(kMaxCastMessageBytes));
+                m_buffer.clear();
+                m_readState = ReadState::READING_HEADER;
+                m_expectedLen = 0;
+                if (m_socket) m_socket->disconnectFromHost();
+                return;
+            }
             m_readState = ReadState::READING_PAYLOAD;
         }
 
         if (m_readState == ReadState::READING_PAYLOAD) {
-            if (static_cast<uint32_t>(m_buffer.size()) < m_expectedLen) break;
+            if (m_buffer.size() < static_cast<qsizetype>(m_expectedLen)) break;
 
             // Extract exactly the expected payload bytes
             QByteArray payload = m_buffer.left(static_cast<int>(m_expectedLen));

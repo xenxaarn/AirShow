@@ -283,3 +283,63 @@ target_link_libraries(test_security PRIVATE
 )
 
 gtest_discover_tests(test_security TEST_SUFFIX "" PROPERTIES TIMEOUT 30)
+
+# Robustness / correctness benchmark (run scenarios in separate processes;
+# see tools or invoke each scenario manually with a timeout).
+add_executable(bench_robustness
+  bench_robustness.cpp
+  ${CMAKE_SOURCE_DIR}/src/protocol/AirShowHandler.cpp
+  ${CMAKE_SOURCE_DIR}/src/protocol/MiracastHandler.cpp
+  ${CMAKE_SOURCE_DIR}/src/protocol/DlnaHandler.cpp
+  ${CMAKE_SOURCE_DIR}/src/cast/CastAuth.cpp
+  ${CMAKE_SOURCE_DIR}/src/cast/CastSession.cpp
+  ${CMAKE_SOURCE_DIR}/src/cast/CastStreamingOffer.cpp
+  ${CMAKE_SOURCE_DIR}/src/cast/CastStreamingReceiver.cpp
+  ${CMAKE_SOURCE_DIR}/src/ui/ConnectionBridge.cpp
+  ${CMAKE_SOURCE_DIR}/src/pipeline/MediaPipeline.cpp
+  ${CMAKE_SOURCE_DIR}/src/settings/AppSettings.cpp
+  ${CMAKE_SOURCE_DIR}/src/security/SecurityManager.cpp
+  ${CMAKE_SOURCE_DIR}/src/discovery/UpnpAdvertiser.cpp
+  ${CMAKE_SOURCE_DIR}/src/web/WebInterface.cpp
+  ${CAST_PROTO_SRCS}
+)
+
+target_include_directories(bench_robustness PRIVATE
+  ${CMAKE_SOURCE_DIR}/src
+  ${CMAKE_BINARY_DIR}
+  ${Protobuf_INCLUDE_DIRS}
+)
+
+target_link_libraries(bench_robustness PRIVATE
+  Qt6::Core
+  Qt6::Gui
+  Qt6::Network
+  PkgConfig::GST
+  ${AIRSHOW_UPNP_TARGET}
+  OpenSSL::SSL
+  OpenSSL::Crypto
+  protobuf::libprotobuf
+)
+target_compile_definitions(bench_robustness PRIVATE
+  AIRSHOW_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+)
+
+# Register every benchmark scenario as a CTest regression test with a hard
+# per-test timeout. Exit status is 1 when the JSON "ok" field is false.
+foreach(_bench_scenario
+    airshow_bad_frame_len
+    airshow_handshake_overflow
+    airshow_approval
+    miracast_negative_length
+    miracast_rtsp_overflow
+    cast_session_oversize
+    cast_streaming_maxpacketid
+    security_stale_approval
+    security_async_trust
+    web_fragmented_request
+    upnp_xml_escaping
+)
+  add_test(NAME bench_${_bench_scenario}
+           COMMAND bench_robustness ${_bench_scenario})
+  set_tests_properties(bench_${_bench_scenario} PROPERTIES TIMEOUT 5)
+endforeach()
